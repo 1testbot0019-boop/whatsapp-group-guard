@@ -2,7 +2,7 @@ import express from 'express';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import pino from 'pino';
-import qrcode from 'qrcode-terminal';
+import QRCode from 'qrcode';
 import makeWASocket, {
   DisconnectReason,
   useMultiFileAuthState
@@ -12,6 +12,8 @@ const PORT = Number(process.env.PORT || 10000);
 const GROUP_JID = (process.env.GROUP_JID || '').trim();
 const AUTH_DIR = process.env.AUTH_DIR || '/var/data/auth';
 const STORE_FILE = process.env.STORE_FILE || '/var/data/moderation.json';
+const QR_PAGE_PASSWORD = process.env.QR_PAGE_PASSWORD || '';
+let qrImageDataUrl = null;
 
 const LINK_REGEX =
   /\b(?:https?:\/\/|www\.)[^\s<]+|\b(?:[a-z0-9-]+\.)+[a-z]{2,24}\b(?:\/[^\s<]*)?/i;
@@ -41,7 +43,30 @@ app.get('/healthz', (_req, res) => {
   });
 });
 app.get('/', (_req, res) => {
-  res.type('text').send('WhatsApp Group Guard is running.');
+  res.type('text').send('WhatsApp Group Guard is running. Open /qr to pair WhatsApp.');
+});
+
+app.get('/qr', async (req, res) => {
+  if (!QR_PAGE_PASSWORD) {
+    return res.status(503).type('text').send('Set QR_PAGE_PASSWORD in Render Environment before using this page.');
+  }
+
+  const auth = req.headers.authorization || '';
+  const [scheme, encoded] = auth.split(' ');
+  let credentials = '';
+  try {
+    if (scheme === 'Basic' && encoded) credentials = Buffer.from(encoded, 'base64').toString('utf8');
+  } catch {}
+  const password = credentials.includes(':') ? credentials.slice(credentials.indexOf(':') + 1) : '';
+  if (scheme !== 'Basic' || password !== QR_PAGE_PASSWORD) {
+    res.set('WWW-Authenticate', 'Basic realm="WhatsApp QR pairing"');
+    return res.status(401).type('text').send('Authentication required.');
+  }
+
+  res.type('html').send(`<!doctype html>
+<html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>WhatsApp Pairing QR</title>
+<style>body{font-family:Arial,sans-serif;background:#f5f7f8;color:#18212b;display:grid;place-items:center;min-height:100vh;margin:0}.card{background:white;padding:28px;border-radius:16px;box-shadow:0 8px 32px #0001;text-align:center;max-width:420px;width:calc(100% - 40px)}img{width:min(300px,80vw);height:auto}.muted{color:#596575;line-height:1.5}</style></head>
+<body><main class="card"><h2>WhatsApp Group Guard</h2>${qrImageDataUrl ? '<img alt="WhatsApp linking QR code" src="' + qrImageDataUrl + '">' : '<p class="muted">QR code is not ready yet. Refresh this page in a few seconds.</p>'}<p class="muted">On your phone: WhatsApp → Linked devices → Link a device. Keep this page private and do not share the QR code.</p><button onclick="location.reload()">Refresh QR</button></main></body></html>`);
 });
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`Health server listening on ${PORT}`);
@@ -328,11 +353,16 @@ async function startWhatsApp() {
 
     sock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
       if (qr) {
-        console.log('\nScan this QR using WhatsApp > Linked devices > Link a device:\n');
-        qrcode.generate(qr, { small: true });
+        try {
+          qrImageDataUrl = await QRCode.toDataURL(qr, { width: 360, margin: 2 });
+          console.log('WhatsApp pairing QR is ready at the protected /qr page.');
+        } catch (error) {
+          console.error('Could not render pairing QR:', error);
+        }
       }
 
       if (connection === 'open') {
+        qrImageDataUrl = null;
         connectionState = 'connected';
         connecting = false;
         console.log('WhatsApp connected.');
